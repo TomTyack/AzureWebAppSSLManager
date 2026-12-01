@@ -108,7 +108,10 @@ namespace WebAppSSLManager
 
             _logger.LogInformation($"Authorizing order for {_hostname}");
 
-            var authz = (await order.Authorizations()).First();
+            // Let's Encrypt occasionally answers "No order for ID" when the order is read back
+            // immediately after creation (read-after-write lag). Retry a few times before giving up.
+            var authz = (await RetryAsync(() => order.Authorizations(), "loading order authorizations")).First();
+            var authzResource = await authz.Resource();
             var dnsChallenge = await authz.Dns();
             var dnsTxt = _acme.AccountKey.DnsTxt(dnsChallenge.Token);
 
@@ -122,27 +125,48 @@ namespace WebAppSSLManager
 
             var recordName = recordFullName.Replace($".{_basedomain}", "");
 
-            await AzureHelper.RemoveDNSVerificationTXTRecord(recordName); //to be sure we start clean
-            await AzureHelper.CreateDNSVerificationTXTRecord(recordName, dnsTxt);
+            Certes.Acme.Resource.ChallengeStatus? challengeStatus = null;
 
-            // Validating immediately after creating the TXT record races Azure DNS propagation: Let's
-            // Encrypt can check before the record is live, which fails the challenge and flips the
-            // authorization out of "pending" - so every retry after that first failure errors with
-            // "authorization must be pending" instead of actually retrying. Give DNS time to propagate first.
-            _logger.LogInformation($"   Waiting {Settings.WaitTimeBeforeValidate.TotalSeconds}s for DNS propagation before validating...");
-            await Task.Delay(Settings.WaitTimeBeforeValidate);
-
-            _logger.LogInformation($"   Validating DNS authorization challenge. Can take up to 90 seconds...");
-            var validatedChallege = await dnsChallenge.Validate();
-            var waitUntil = DateTime.Now.AddSeconds(90);
-
-            while (validatedChallege.Status != Certes.Acme.Resource.ChallengeStatus.Valid && DateTime.Now < waitUntil)
+            if (authzResource.Status == Certes.Acme.Resource.AuthorizationStatus.Valid)
             {
-                Thread.Sleep(1 * 1000);
-                validatedChallege = await dnsChallenge.Validate();
+                // Let's Encrypt reuses a recently validated authorization for the same account/hostname.
+                // Posting to its challenge again fails with "authorization must be pending", so skip straight
+                // to issuing the certificate.
+                _logger.LogInformation($"   Authorization for {_hostname} is already valid (reused) - skipping DNS challenge");
+                challengeStatus = Certes.Acme.Resource.ChallengeStatus.Valid;
+            }
+            else
+            {
+                await AzureHelper.RemoveDNSVerificationTXTRecord(recordName); //to be sure we start clean
+                await AzureHelper.CreateDNSVerificationTXTRecord(recordName, dnsTxt);
+
+                // Validating immediately after creating the TXT record races Azure DNS propagation: Let's
+                // Encrypt can check before the record is live, which fails the challenge and flips the
+                // authorization out of "pending" - so every retry after that first failure errors with
+                // "authorization must be pending" instead of actually retrying. Give DNS time to propagate first.
+                _logger.LogInformation($"   Waiting {Settings.WaitTimeBeforeValidate.TotalSeconds}s for DNS propagation before validating...");
+                await Task.Delay(Settings.WaitTimeBeforeValidate);
+
+                _logger.LogInformation($"   Validating DNS authorization challenge. Can take up to 90 seconds...");
+                // Trigger validation once, then poll the challenge resource. Calling Validate() repeatedly
+                // fails with "authorization must be pending" once the authorization leaves the pending state.
+                var validatedChallege = await dnsChallenge.Validate();
+                var waitUntil = DateTime.Now.AddSeconds(90);
+
+                while ((validatedChallege.Status == Certes.Acme.Resource.ChallengeStatus.Pending
+                        || validatedChallege.Status == Certes.Acme.Resource.ChallengeStatus.Processing)
+                       && DateTime.Now < waitUntil)
+                {
+                    await Task.Delay(2 * 1000);
+                    validatedChallege = await dnsChallenge.Resource();
+                }
+
+                challengeStatus = validatedChallege.Status;
+                if (challengeStatus != Certes.Acme.Resource.ChallengeStatus.Valid)
+                    _logger.LogError($"   DNS challenge ended with status {challengeStatus}: {validatedChallege.Error?.Detail}");
             }
 
-            if (validatedChallege.Status == Certes.Acme.Resource.ChallengeStatus.Valid)
+            if (challengeStatus == Certes.Acme.Resource.ChallengeStatus.Valid)
             {
                 _logger.LogInformation($"   DNS authorization challenge successfully completed");
                 _logger.LogInformation(Environment.NewLine);
@@ -152,7 +176,7 @@ namespace WebAppSSLManager
                 var privateKey = KeyFactory.NewKey(KeyAlgorithm.ES256);
 
                 _certinfo.CommonName = _hostname;
-                var cert = await order.Generate(_certinfo, privateKey);
+                var cert = await RetryAsync(() => order.Generate(_certinfo, privateKey), "finalizing order");
 
                 _logger.LogInformation($"   Exporting full chain certification");
                 var certPem = cert.ToPem();
@@ -170,10 +194,37 @@ namespace WebAppSSLManager
             else
             {
                 _logger.LogError("AUTHORIZAION PROCESS INVALID");
+                await AzureHelper.RemoveDNSVerificationTXTRecord(recordName);
                 return false;
             }
 
             return true;
+        }
+
+        private static async Task<T> RetryAsync<T>(Func<Task<T>> action, string description, int attempts = 5)
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return await action();
+                }
+                catch (AcmeRequestException ex) when (attempt < attempts && IsTransient(ex))
+                {
+                    var delay = TimeSpan.FromSeconds(3 * attempt);
+                    _logger.LogWarning($"   Transient ACME error while {description} (attempt {attempt}/{attempts}): {ex.Message}. Retrying in {delay.TotalSeconds}s");
+                    await Task.Delay(delay);
+                }
+            }
+        }
+
+        private static bool IsTransient(AcmeRequestException ex)
+        {
+            var msg = ex.Message ?? string.Empty;
+            return msg.Contains("No order for ID")
+                || msg.Contains("No authorization for ID")
+                || msg.Contains("badNonce")
+                || msg.Contains("serverInternal");
         }
     }
 }
